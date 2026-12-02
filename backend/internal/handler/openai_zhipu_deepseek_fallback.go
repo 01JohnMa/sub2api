@@ -20,6 +20,9 @@ import (
 type zhipuDeepSeekFallback struct {
 	rule config.GatewayZhipuDeepSeekFallbackConfig
 	used bool
+	// sanitize is set when the request can only be replayed after dropping
+	// provider-owned items; nil means the body is portable as-is.
+	sanitize *zhipuFallbackSanitization
 }
 
 func (h *OpenAIGatewayHandler) zhipuFallback(apiKey *service.APIKey, subscription *service.UserSubscription, model string, body []byte) *zhipuDeepSeekFallback {
@@ -34,30 +37,17 @@ func (h *OpenAIGatewayHandler) zhipuFallback(apiKey *service.APIKey, subscriptio
 	if rule.SourceKeyID > 0 && apiKey.ID != rule.SourceKeyID {
 		return nil
 	}
-	// Server-held history and background Responses jobs are not portable to another provider.
-	for _, field := range []string{"previous_response_id", "conversation", "container"} {
-		if v := gjson.GetBytes(body, field); v.Exists() && v.Type != gjson.Null && v.String() != "" {
-			return nil
-		}
-	}
+	// Background Responses jobs run on the source side and cannot be resumed here.
 	if gjson.GetBytes(body, "background").Bool() {
 		return nil
 	}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
-		// encrypted_content: null is what clients replay when the upstream returned
-		// no encrypted reasoning (Codex does this on every turn after the first);
-		// only real ciphertext makes the item non-portable.
-		if v := item.Get("encrypted_content"); v.Exists() && v.Type != gjson.Null && v.String() != "" {
-			return nil
-		}
-		if item.Get("type").String() == "item_reference" {
-			return nil
-		}
-	}
-	if coverage := service.AnalyzeToolCallOutputContextCoverageBytes(body); coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs {
+	// Provider-owned items (opaque reasoning, server-held references, unpaired
+	// tool calls) are dropped so the conversation itself can still fail over.
+	sanitization, portable := planZhipuFallbackSanitization(body)
+	if !portable {
 		return nil
 	}
-	return &zhipuDeepSeekFallback{rule: rule}
+	return &zhipuDeepSeekFallback{rule: rule, sanitize: sanitization}
 }
 
 // zhipuPoolExhaustedTransient reports an empty Zhipu pool caused by transient
@@ -200,7 +190,18 @@ func (h *OpenAIGatewayHandler) tryZhipuFallback(c *gin.Context, f *zhipuDeepSeek
 	mapping.MappedModel = openAIChannelForwardModel(mapping, f.rule.TargetModel)
 	mapping.Mapped = true
 	mapping.BillingModelSource = service.BillingModelSourceUpstream
-	estimate := tokenInflightEstimate(f.rule.TargetModel, body)
+	targetBodySource := body
+	if f.sanitize != nil {
+		targetBodySource = f.zhipuSanitizedBody(body)
+		reqLog.Info("openai.zhipu_fallback_sanitized",
+			zap.Int("dropped_reasoning", f.sanitize.DroppedReasoning),
+			zap.Int("dropped_item_references", f.sanitize.DroppedItemReferences),
+			zap.Int("dropped_tool_items", f.sanitize.DroppedToolItems),
+			zap.Bool("dropped_server_history", f.sanitize.DroppedServerHistory),
+			zap.Int("original_bytes", len(body)),
+			zap.Int("sanitized_bytes", len(targetBodySource)))
+	}
+	estimate := tokenInflightEstimate(f.rule.TargetModel, targetBodySource)
 	if cost, priced := h.gatewayService.EstimateInflightReservation(ctx, targetKey, estimate); !priced || cost <= 0 {
 		reqLog.Info("openai.zhipu_fallback_skipped", zap.String("reason", "target_unpriced"))
 		return nil, service.ChannelMappingResult{}, "", nil
@@ -210,7 +211,7 @@ func (h *OpenAIGatewayHandler) tryZhipuFallback(c *gin.Context, f *zhipuDeepSeek
 		reqLog.Info("openai.zhipu_fallback_skipped", zap.String("reason", "no_auth_subject"))
 		return nil, service.ChannelMappingResult{}, "", nil
 	}
-	targetBody := h.gatewayService.ReplaceModelInBody(body, mapping.MappedModel)
+	targetBody := h.gatewayService.ReplaceModelInBody(targetBodySource, mapping.MappedModel)
 	if decision := h.checkSecurityAuditStage(c, reqLog, targetKey, subject, protocol, mapping.MappedModel, targetBody, "zhipu_deepseek_fallback"); decision != nil && !decision.AllowNextStage {
 		reqLog.Info("openai.zhipu_fallback_skipped", zap.String("reason", "security_audit_blocked"))
 		return nil, service.ChannelMappingResult{}, "", nil

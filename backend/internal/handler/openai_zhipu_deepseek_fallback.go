@@ -44,7 +44,13 @@ func (h *OpenAIGatewayHandler) zhipuFallback(apiKey *service.APIKey, subscriptio
 		return nil
 	}
 	for _, item := range gjson.GetBytes(body, "input").Array() {
-		if item.Get("encrypted_content").Exists() || item.Get("type").String() == "item_reference" {
+		// encrypted_content: null is what clients replay when the upstream returned
+		// no encrypted reasoning (Codex does this on every turn after the first);
+		// only real ciphertext makes the item non-portable.
+		if v := item.Get("encrypted_content"); v.Exists() && v.Type != gjson.Null && v.String() != "" {
+			return nil
+		}
+		if item.Get("type").String() == "item_reference" {
 			return nil
 		}
 	}

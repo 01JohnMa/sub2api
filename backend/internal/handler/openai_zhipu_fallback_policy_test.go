@@ -51,6 +51,14 @@ func TestZhipuFallbackScope(t *testing.T) {
 	} {
 		require.Nil(t, h.zhipuFallback(key, nil, "glm-5.3", []byte(body)), body)
 	}
+	// Clients such as Codex replay reasoning items with an explicit null when the
+	// upstream returned no encrypted reasoning; that must not disable the fallback.
+	require.NotNil(t, h.zhipuFallback(key, nil, "glm-5.3",
+		[]byte(`{"input":[{"type":"reasoning","encrypted_content":null}]}`)),
+		"null encrypted_content is not portable-sensitive")
+	require.NotNil(t, h.zhipuFallback(key, nil, "glm-5.3",
+		[]byte(`{"input":[{"type":"reasoning","encrypted_content":""}]}`)),
+		"empty encrypted_content is not ciphertext")
 	otherKey := *key
 	otherKey.ID++
 	require.Nil(t, h.zhipuFallback(&otherKey, nil, "glm-5.3", body))
